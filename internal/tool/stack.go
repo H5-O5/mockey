@@ -53,12 +53,6 @@ func currentStack(g unsafe.Pointer) gStack {
 	return *(*gStack)(g)
 }
 
-// stackReserve is the headroom made available before every reflect call that
-// consumes guarded arguments. It must cover reflect.Value.Call up to the point
-// where the arguments are copied into registers or the callee frame, which is
-// on the order of a few KiB; the margin keeps that window free of growth.
-const stackReserve = 32 << 10
-
 // StackGuard tracks the stack a set of hook arguments was captured on.
 type StackGuard struct {
 	g      unsafe.Pointer
@@ -73,19 +67,25 @@ func NewStackGuard() *StackGuard {
 	return &StackGuard{g: g, lo: s.lo, hi: s.hi}
 }
 
-// Fix makes args safe to hand to a reflect call: it first reserves stack
-// headroom (so the call setup itself cannot move the stack again), then
-// relocates every argument word that points into the stack the arguments were
-// captured on. Values are replaced in place; untouched values are kept as is.
+// Fix relocates every argument word that still points into the stack the
+// arguments were captured on, if -- and only if -- the goroutine stack has
+// actually moved since. Values are replaced in place; untouched values are
+// kept as is.
+//
+// Fix must never move the stack itself. An earlier revision forced a
+// copystack here, to reserve headroom for the reflect call that follows. That
+// turned every mocked call into a stack move followed by hand-rewritten
+// argument words, and corrupted hook results even when nothing else moved the
+// stack: a returned slice was freed while still in use, or the GC aborted with
+// "found bad pointer in Go heap" (TestHookResultSurvivesWithoutStackMove). A
+// stack that grows between Fix and the reflect call is the same narrow window
+// the unguarded code had.
 func (sg *StackGuard) Fix(args []reflect.Value) {
 	if sg == nil {
 		return
 	}
-	if getG() == sg.g {
-		ReserveStack()
-	}
 	cur := currentStack(sg.g)
-	if cur.hi == sg.hi {
+	if cur.lo == sg.lo && cur.hi == sg.hi {
 		return
 	}
 	delta := cur.hi - sg.hi
@@ -113,30 +113,6 @@ func (sg *StackGuard) Release(args []reflect.Value) {
 	for i := range args {
 		walkValue(&args[i], cur.lo, cur.hi, drop)
 	}
-}
-
-// ReserveStack guarantees at least stackReserve bytes of free stack below the
-// caller, growing the stack now if needed.
-//
-//go:noinline
-func ReserveStack() {
-	var probe byte
-	sp := uintptr(unsafe.Pointer(&probe))
-	if s := currentStack(getG()); sp-s.lo > stackReserve {
-		return
-	}
-	growStack()
-}
-
-//go:noinline
-func growStack() byte {
-	var buf [stackReserve]byte
-	return touchStack(buf[:])
-}
-
-//go:noinline
-func touchStack(b []byte) byte {
-	return b[len(b)-1]
 }
 
 // valueHeader mirrors reflect.Value: type, data pointer, flag.
