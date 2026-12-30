@@ -127,6 +127,26 @@ func PatchValue(target, hook, proxy reflect.Value, unsafe bool) *Patch {
 	var proxyPrefix []byte
 	var usedShortBranch bool
 
+	// Legacy 12-byte path, preferred whenever it is safe.
+	//
+	// The relocated long-jump trampoline is the path every supported toolchain
+	// used before the short-branch work, and it is the only one whose hook
+	// entry semantics are fully exercised on real Go builds. The five-byte
+	// E9 relay below is a rescue path for functions too short for twelve bytes
+	// (an early RET); it must not become the default for ordinary prologues
+	// that merely contain a PC-relative instruction (the stack-check
+	// CMP/JBE sequence is the common case). On an optimized build such a
+	// prologue stays below the compiler's inlining threshold only with -l, and
+	// routing it through the relay produced a hook that was entered twice
+	// (call-count assertions saw 2 instead of 1 on multi-module SDK factories).
+	//
+	// So: try the legacy cut first. When its prefix relocates cleanly, use it.
+	// Only fall through to the relay when the legacy cut itself is infeasible
+	// (early RET / too short) or relocation fails.
+	legacyIdx, legacyOK := inst.TryDisassemble(targetCodeBuf, len(hookCode), true)
+	tool.DebugPrintf("PATCH-ROUTE %s legacyOK=%v idx=%d pcrel=%v unsafe=%v shortSize=%d\n",
+		targetName(targetAddr), legacyOK, legacyIdx,
+		legacyOK && inst.HasPCRelative(targetCodeBuf[:legacyIdx]), unsafe, inst.ShortBranchSize())
 	if unsafe || inst.ShortBranchSize() == 0 {
 		// Keep MockUnsafe and non-amd64 architectures on the legacy path.
 		cuttingIdx = disassembleOrExplain(targetAddr, targetCodeBuf, len(hookCode), !unsafe)
@@ -139,10 +159,23 @@ func PatchValue(target, hook, proxy reflect.Value, unsafe bool) *Patch {
 		} else {
 			tool.Assert(false, "cannot relocate displaced entry of %s: %v", targetName(targetAddr), err)
 		}
-	} else if idx, ok := inst.TryDisassemble(targetCodeBuf, len(hookCode), true); ok && !inst.HasPCRelative(targetCodeBuf[:idx]) {
-		// Preserve the existing 12-byte entry sequence when its trampoline prefix
-		// is position independent.
-		cuttingIdx = idx
+	} else if legacyOK {
+		// Ordinary (long enough) function: reproduce upstream v1.4.6 exactly.
+		//
+		// The upstream trampoline copies the cut prefix VERBATIM into a generic
+		// page and jumps back to targetAddr+cuttingIdx. That is correct for the
+		// standard Go prologue shape (CMP + stack-check JBE): the JBE is a short
+		// forward branch to code inside the same function, and leaving the bytes
+		// unrelocated matches upstream byte-for-byte, which is green on the real
+		// ti/netlink suite.
+		//
+		// The fork's Relocate/short-relay machinery must not replace this for a
+		// normal prologue: relocating the JBE widened it to rel32 and rewrote its
+		// target wrongly in Bazel builds, so an Origin-wrapped mock called back
+		// through the relay re-entered the patched entry (hook times=2 for one
+		// call). Those paths remain available only as the rescue below when the
+		// legacy cut itself is infeasible (early RET / function too short).
+		cuttingIdx = legacyIdx
 		proxyCode = common.AllocatePage()
 		proxyPrefix = targetCodeBuf[:cuttingIdx]
 	} else if shortCode, shortIdx, shortPrefix, shortPage, ok := tryShortBranch(targetAddr, targetCodeBuf, hookAddr); ok {
@@ -202,7 +235,18 @@ func PatchValue(target, hook, proxy reflect.Value, unsafe bool) *Patch {
 	//
 	// Unpatch always restored the whole cutting point, so it never contributed:
 	// the entry has to be decodable *while patched*, not only after.
-	hookCode = inst.PadEntry(hookCode, cuttingIdx)
+	// Write only the branch sequence, matching upstream v1.4.6 byte-for-byte.
+	// PadEntry extends the write to cuttingIdx, which on a normal prologue is
+	// 15 bytes once the stack-check JBE is included; the extra bytes overwrite
+	// the JBE itself with NOPs/bytes that later disassembly and the trampoline
+	// target boundary interact with incorrectly (Origin/proxy re-entry). The
+	// branch already leaves the entry before the untouched tail is executed,
+	// so the extra overwrite is unnecessary. PadEntry is retained only for the
+	// short-relay path, whose E9 is shorter than its cut and needs the tail
+	// neutralised.
+	if usedShortBranch {
+		hookCode = inst.PadEntry(hookCode, cuttingIdx)
+	}
 	mem.WriteWithSTW(targetAddr, hookCode)
 
 	return &Patch{base: targetAddr, code: proxyCode, original: original, hook: hook.Interface(), shortBranch: usedShortBranch}
