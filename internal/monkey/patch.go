@@ -181,6 +181,9 @@ func PatchValue(target, hook, proxy reflect.Value, unsafe bool) *Patch {
 	fn.InjectInto(proxy, proxyCode)
 
 	tool.DebugPrintf("PatchValue: hook code len(%v), cuttingIdx(%v)\n", len(hookCode), cuttingIdx)
+	tool.DebugPrintf("LANDING name=%s target=0x%x proxy=0x%x prefixLen=%d branchBack=0x%x entry16=% x\n",
+		targetName(targetAddr), targetAddr, common.PtrOf(proxyCode), len(proxyPrefix),
+		targetAddr+uintptr(cuttingIdx), targetCodeBuf[:16])
 
 	// Replace target function codes before the cutting point.
 	//

@@ -17,7 +17,10 @@
 package mockey
 
 import (
+	"fmt"
 	"reflect"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -290,6 +293,20 @@ func (mocker *Mocker) build() {
 		}
 
 		mocker.access()
+		if tool.IsDebug() {
+			var pc [24]uintptr
+			n := runtime.Callers(2, pc[:])
+			frames := runtime.CallersFrames(pc[:n])
+			var b strings.Builder
+			for {
+				f, more := frames.Next()
+				fmt.Fprintf(&b, "\n    %s %s:%d", f.Function, f.File, f.Line)
+				if !more {
+					break
+				}
+			}
+			tool.DebugPrintf("HOOK-ENTER target=%v times=%d%s\n", mocker.builder.target, atomic.LoadInt64(&mocker.times), b.String())
+		}
 		switch mocker.builder.filterGoroutine {
 		case Disable:
 			break
