@@ -160,29 +160,37 @@ func PatchValue(target, hook, proxy reflect.Value, unsafe bool) *Patch {
 			tool.Assert(false, "cannot relocate displaced entry of %s: %v", targetName(targetAddr), err)
 		}
 	} else if legacyOK {
+		// The trampoline page MUST be allocated within rel32 reach of the target
+		// whenever the displaced prefix contains PC-relative control flow: the
+		// prefix is relocated (short branches widen to rel32) and its forward
+		// targets live inside the target function. A far page (the generic
+		// AllocatePage address space can be gigabytes away) makes relocation fail
+		// with "outside rel32 range", which previously rerouted ordinary prologues
+		// into the short relay and double-entered the hook via Origin/proxy.
+		// Prefer a near page; fall back to a generic one only when the allocator
+		// cannot place it nearby (the verbatim path then has the same reach as
+		// upstream v1.4.6).
+		nearPage, nearErr := common.AllocatePageNear(targetAddr)
+		if nearErr == nil {
+			proxyCode = nearPage
+		} else {
+			tool.DebugPrintf("PatchValue: no near page for %s: %v; using generic page\n", targetName(targetAddr), nearErr)
+			proxyCode = common.AllocatePage()
+		}
 		if idx, ok := inst.TryDisassemble(targetCodeBuf, len(hookCode), true); ok && !inst.HasPCRelative(targetCodeBuf[:idx]) {
 			// Preserve the existing 12-byte entry sequence when its trampoline prefix
 			// is position independent.
 			cuttingIdx = idx
-			proxyCode = common.AllocatePage()
 			proxyPrefix = targetCodeBuf[:cuttingIdx]
 		} else {
-			// PC-relative prologue. The upstream (pre-relocation) behaviour copies
-			// the prefix verbatim into the trampoline; that is correct whenever the
-			// displaced instructions do not themselves transfer control relative to
-			// their own address (a stack-check JBE that only branches forward to
-			// inside the same function keeps working because the trampoline's
-			// copied bytes land at a different address though -- see TASK-567).
-			// Prefer a clean relocation; if it cannot be encoded (e.g. a short
-			// conditional branch widened to rel32 that the mapped target cannot
-			// reach from the trampoline page), keep the verbatim upstream path
-			// rather than routing a normal prologue through the short relay, which
-			// re-enters the patched entry through Origin/proxy and double-counts.
+			// PC-relative prologue: relocate into the near trampoline page.
 			cuttingIdx = legacyIdx
-			proxyCode = common.AllocatePage()
 			if relocated, err := inst.Relocate(targetCodeBuf[:cuttingIdx], targetAddr, common.PtrOf(proxyCode)); err == nil {
 				proxyPrefix = relocated
 			} else {
+				// Relocation still failed (target outside the function range or an
+				// unsupported encoding). Keep the upstream verbatim prefix rather
+				// than use the short relay for an ordinary prologue.
 				tool.DebugPrintf("PatchValue: legacy relocation unavailable for %s: %v; keeping verbatim prefix\n", targetName(targetAddr), err)
 				proxyPrefix = targetCodeBuf[:cuttingIdx]
 			}
