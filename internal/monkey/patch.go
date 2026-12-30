@@ -235,7 +235,18 @@ func PatchValue(target, hook, proxy reflect.Value, unsafe bool) *Patch {
 	//
 	// Unpatch always restored the whole cutting point, so it never contributed:
 	// the entry has to be decodable *while patched*, not only after.
-	hookCode = inst.PadEntry(hookCode, cuttingIdx)
+	// Write only the branch sequence, matching upstream v1.4.6 byte-for-byte.
+	// PadEntry extends the write to cuttingIdx, which on a normal prologue is
+	// 15 bytes once the stack-check JBE is included; the extra bytes overwrite
+	// the JBE itself with NOPs/bytes that later disassembly and the trampoline
+	// target boundary interact with incorrectly (Origin/proxy re-entry). The
+	// branch already leaves the entry before the untouched tail is executed,
+	// so the extra overwrite is unnecessary. PadEntry is retained only for the
+	// short-relay path, whose E9 is shorter than its cut and needs the tail
+	// neutralised.
+	if usedShortBranch {
+		hookCode = inst.PadEntry(hookCode, cuttingIdx)
+	}
 	mem.WriteWithSTW(targetAddr, hookCode)
 
 	return &Patch{base: targetAddr, code: proxyCode, original: original, hook: hook.Interface(), shortBranch: usedShortBranch}
