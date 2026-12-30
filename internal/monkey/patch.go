@@ -167,28 +167,24 @@ func PatchValue(target, hook, proxy reflect.Value, unsafe bool) *Patch {
 			proxyCode = common.AllocatePage()
 			proxyPrefix = targetCodeBuf[:cuttingIdx]
 		} else {
-			// PC-relative prologue: the legacy prefix must be relocated. Allocate
-			// the page and relocate before deciding. If relocation succeeds this is
-			// the proven long-jump path; if it fails, fall through to the short
-			// relay instead of asserting (the relay is the capability fallback).
+			// PC-relative prologue. The upstream (pre-relocation) behaviour copies
+			// the prefix verbatim into the trampoline; that is correct whenever the
+			// displaced instructions do not themselves transfer control relative to
+			// their own address (a stack-check JBE that only branches forward to
+			// inside the same function keeps working because the trampoline's
+			// copied bytes land at a different address though -- see TASK-567).
+			// Prefer a clean relocation; if it cannot be encoded (e.g. a short
+			// conditional branch widened to rel32 that the mapped target cannot
+			// reach from the trampoline page), keep the verbatim upstream path
+			// rather than routing a normal prologue through the short relay, which
+			// re-enters the patched entry through Origin/proxy and double-counts.
 			cuttingIdx = legacyIdx
 			proxyCode = common.AllocatePage()
 			if relocated, err := inst.Relocate(targetCodeBuf[:cuttingIdx], targetAddr, common.PtrOf(proxyCode)); err == nil {
 				proxyPrefix = relocated
 			} else {
-				common.ReleasePage(proxyCode)
-				proxyCode = nil
-				tool.DebugPrintf("PatchValue: legacy relocation unavailable for %s: %v; trying short branch\n", targetName(targetAddr), err)
-				if shortCode, shortIdx, shortPrefix, shortPage, ok := tryShortBranch(targetAddr, targetCodeBuf, hookAddr); ok {
-					hookCode, cuttingIdx, proxyPrefix, proxyCode = shortCode, shortIdx, shortPrefix, shortPage
-					usedShortBranch = true
-				} else {
-					// Last resort: legacy path with verbatim prefix; keep the
-					// historical loud failure if Disassemble still rejects it.
-					cuttingIdx = disassembleOrExplain(targetAddr, targetCodeBuf, len(hookCode), true)
-					proxyCode = common.AllocatePage()
-					proxyPrefix = targetCodeBuf[:cuttingIdx]
-				}
+				tool.DebugPrintf("PatchValue: legacy relocation unavailable for %s: %v; keeping verbatim prefix\n", targetName(targetAddr), err)
+				proxyPrefix = targetCodeBuf[:cuttingIdx]
 			}
 		}
 	} else if shortCode, shortIdx, shortPrefix, shortPage, ok := tryShortBranch(targetAddr, targetCodeBuf, hookAddr); ok {
