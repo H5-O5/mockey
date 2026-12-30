@@ -160,41 +160,24 @@ func PatchValue(target, hook, proxy reflect.Value, unsafe bool) *Patch {
 			tool.Assert(false, "cannot relocate displaced entry of %s: %v", targetName(targetAddr), err)
 		}
 	} else if legacyOK {
-		// The trampoline page MUST be allocated within rel32 reach of the target
-		// whenever the displaced prefix contains PC-relative control flow: the
-		// prefix is relocated (short branches widen to rel32) and its forward
-		// targets live inside the target function. A far page (the generic
-		// AllocatePage address space can be gigabytes away) makes relocation fail
-		// with "outside rel32 range", which previously rerouted ordinary prologues
-		// into the short relay and double-entered the hook via Origin/proxy.
-		// Prefer a near page; fall back to a generic one only when the allocator
-		// cannot place it nearby (the verbatim path then has the same reach as
-		// upstream v1.4.6).
-		nearPage, nearErr := common.AllocatePageNear(targetAddr)
-		if nearErr == nil {
-			proxyCode = nearPage
-		} else {
-			tool.DebugPrintf("PatchValue: no near page for %s: %v; using generic page\n", targetName(targetAddr), nearErr)
-			proxyCode = common.AllocatePage()
-		}
-		if idx, ok := inst.TryDisassemble(targetCodeBuf, len(hookCode), true); ok && !inst.HasPCRelative(targetCodeBuf[:idx]) {
-			// Preserve the existing 12-byte entry sequence when its trampoline prefix
-			// is position independent.
-			cuttingIdx = idx
-			proxyPrefix = targetCodeBuf[:cuttingIdx]
-		} else {
-			// PC-relative prologue: relocate into the near trampoline page.
-			cuttingIdx = legacyIdx
-			if relocated, err := inst.Relocate(targetCodeBuf[:cuttingIdx], targetAddr, common.PtrOf(proxyCode)); err == nil {
-				proxyPrefix = relocated
-			} else {
-				// Relocation still failed (target outside the function range or an
-				// unsupported encoding). Keep the upstream verbatim prefix rather
-				// than use the short relay for an ordinary prologue.
-				tool.DebugPrintf("PatchValue: legacy relocation unavailable for %s: %v; keeping verbatim prefix\n", targetName(targetAddr), err)
-				proxyPrefix = targetCodeBuf[:cuttingIdx]
-			}
-		}
+		// Ordinary (long enough) function: reproduce upstream v1.4.6 exactly.
+		//
+		// The upstream trampoline copies the cut prefix VERBATIM into a generic
+		// page and jumps back to targetAddr+cuttingIdx. That is correct for the
+		// standard Go prologue shape (CMP + stack-check JBE): the JBE is a short
+		// forward branch to code inside the same function, and leaving the bytes
+		// unrelocated matches upstream byte-for-byte, which is green on the real
+		// ti/netlink suite.
+		//
+		// The fork's Relocate/short-relay machinery must not replace this for a
+		// normal prologue: relocating the JBE widened it to rel32 and rewrote its
+		// target wrongly in Bazel builds, so an Origin-wrapped mock called back
+		// through the relay re-entered the patched entry (hook times=2 for one
+		// call). Those paths remain available only as the rescue below when the
+		// legacy cut itself is infeasible (early RET / function too short).
+		cuttingIdx = legacyIdx
+		proxyCode = common.AllocatePage()
+		proxyPrefix = targetCodeBuf[:cuttingIdx]
 	} else if shortCode, shortIdx, shortPrefix, shortPage, ok := tryShortBranch(targetAddr, targetCodeBuf, hookAddr); ok {
 		// A five-byte E9 reaches a nearby relay. The relay restores the function
 		// value pointer in RDX before entering the reflect-generated hook.
