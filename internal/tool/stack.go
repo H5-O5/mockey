@@ -89,8 +89,13 @@ func (sg *StackGuard) Fix(args []reflect.Value) {
 		return
 	}
 	delta := cur.hi - sg.hi
-	shift := func(w uintptr) uintptr { return w + delta }
+	shift := func(w uintptr) uintptr {
+		nw := w + delta
+		DebugPrintf("StackGuard: shift word 0x%x -> 0x%x (delta=0x%x)\n", w, nw, delta)
+		return nw
+	}
 	for i := range args {
+		DebugPrintf("StackGuard: arg[%d] kind=%v type=%v\n", i, args[i].Kind(), args[i].Type())
 		walkValue(&args[i], sg.lo, sg.hi, shift)
 	}
 	DebugPrintf("StackGuard: stack moved [0x%x,0x%x) -> [0x%x,0x%x), relocated hook arguments\n", sg.lo, sg.hi, cur.lo, cur.hi)
