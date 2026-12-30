@@ -144,6 +144,9 @@ func PatchValue(target, hook, proxy reflect.Value, unsafe bool) *Patch {
 	// Only fall through to the relay when the legacy cut itself is infeasible
 	// (early RET / too short) or relocation fails.
 	legacyIdx, legacyOK := inst.TryDisassemble(targetCodeBuf, len(hookCode), true)
+	tool.DebugPrintf("PATCH-ROUTE %s legacyOK=%v idx=%d pcrel=%v unsafe=%v shortSize=%d\n",
+		targetName(targetAddr), legacyOK, legacyIdx,
+		legacyOK && inst.HasPCRelative(targetCodeBuf[:legacyIdx]), unsafe, inst.ShortBranchSize())
 	if unsafe || inst.ShortBranchSize() == 0 {
 		// Keep MockUnsafe and non-amd64 architectures on the legacy path.
 		cuttingIdx = disassembleOrExplain(targetAddr, targetCodeBuf, len(hookCode), !unsafe)
