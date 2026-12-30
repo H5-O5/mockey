@@ -127,6 +127,23 @@ func PatchValue(target, hook, proxy reflect.Value, unsafe bool) *Patch {
 	var proxyPrefix []byte
 	var usedShortBranch bool
 
+	// Legacy 12-byte path, preferred whenever it is safe.
+	//
+	// The relocated long-jump trampoline is the path every supported toolchain
+	// used before the short-branch work, and it is the only one whose hook
+	// entry semantics are fully exercised on real Go builds. The five-byte
+	// E9 relay below is a rescue path for functions too short for twelve bytes
+	// (an early RET); it must not become the default for ordinary prologues
+	// that merely contain a PC-relative instruction (the stack-check
+	// CMP/JBE sequence is the common case). On an optimized build such a
+	// prologue stays below the compiler's inlining threshold only with -l, and
+	// routing it through the relay produced a hook that was entered twice
+	// (call-count assertions saw 2 instead of 1 on multi-module SDK factories).
+	//
+	// So: try the legacy cut first. When its prefix relocates cleanly, use it.
+	// Only fall through to the relay when the legacy cut itself is infeasible
+	// (early RET / too short) or relocation fails.
+	legacyIdx, legacyOK := inst.TryDisassemble(targetCodeBuf, len(hookCode), true)
 	if unsafe || inst.ShortBranchSize() == 0 {
 		// Keep MockUnsafe and non-amd64 architectures on the legacy path.
 		cuttingIdx = disassembleOrExplain(targetAddr, targetCodeBuf, len(hookCode), !unsafe)
@@ -139,12 +156,38 @@ func PatchValue(target, hook, proxy reflect.Value, unsafe bool) *Patch {
 		} else {
 			tool.Assert(false, "cannot relocate displaced entry of %s: %v", targetName(targetAddr), err)
 		}
-	} else if idx, ok := inst.TryDisassemble(targetCodeBuf, len(hookCode), true); ok && !inst.HasPCRelative(targetCodeBuf[:idx]) {
-		// Preserve the existing 12-byte entry sequence when its trampoline prefix
-		// is position independent.
-		cuttingIdx = idx
-		proxyCode = common.AllocatePage()
-		proxyPrefix = targetCodeBuf[:cuttingIdx]
+	} else if legacyOK {
+		if idx, ok := inst.TryDisassemble(targetCodeBuf, len(hookCode), true); ok && !inst.HasPCRelative(targetCodeBuf[:idx]) {
+			// Preserve the existing 12-byte entry sequence when its trampoline prefix
+			// is position independent.
+			cuttingIdx = idx
+			proxyCode = common.AllocatePage()
+			proxyPrefix = targetCodeBuf[:cuttingIdx]
+		} else {
+			// PC-relative prologue: the legacy prefix must be relocated. Allocate
+			// the page and relocate before deciding. If relocation succeeds this is
+			// the proven long-jump path; if it fails, fall through to the short
+			// relay instead of asserting (the relay is the capability fallback).
+			cuttingIdx = legacyIdx
+			proxyCode = common.AllocatePage()
+			if relocated, err := inst.Relocate(targetCodeBuf[:cuttingIdx], targetAddr, common.PtrOf(proxyCode)); err == nil {
+				proxyPrefix = relocated
+			} else {
+				common.ReleasePage(proxyCode)
+				proxyCode = nil
+				tool.DebugPrintf("PatchValue: legacy relocation unavailable for %s: %v; trying short branch\n", targetName(targetAddr), err)
+				if shortCode, shortIdx, shortPrefix, shortPage, ok := tryShortBranch(targetAddr, targetCodeBuf, hookAddr); ok {
+					hookCode, cuttingIdx, proxyPrefix, proxyCode = shortCode, shortIdx, shortPrefix, shortPage
+					usedShortBranch = true
+				} else {
+					// Last resort: legacy path with verbatim prefix; keep the
+					// historical loud failure if Disassemble still rejects it.
+					cuttingIdx = disassembleOrExplain(targetAddr, targetCodeBuf, len(hookCode), true)
+					proxyCode = common.AllocatePage()
+					proxyPrefix = targetCodeBuf[:cuttingIdx]
+				}
+			}
+		}
 	} else if shortCode, shortIdx, shortPrefix, shortPage, ok := tryShortBranch(targetAddr, targetCodeBuf, hookAddr); ok {
 		// A five-byte E9 reaches a nearby relay. The relay restores the function
 		// value pointer in RDX before entering the reflect-generated hook.
